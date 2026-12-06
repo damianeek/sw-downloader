@@ -1,20 +1,15 @@
 /**
- * Entry point — three cron jobs:
+ * Entry point — cron jobs (plus a daily yt-dlp update):
  *
- *  JOB 1 — "find" initial  (default: Sat 20:05)
- *    First trigger for the weekly stream.
+ *  JOB 1 — "find"          (default: every 15 min, any day)
+ *    Looks for a fresh, long video. A newly found one is saved to state and
+ *    the download job runs right away. An optional FIND_RETRY_CRON adds
+ *    extra checks on top.
  *
- *  JOB 2 — "find" retry    (default: every 5 min, Sat 20:00–23:59)
- *    Keeps looking every 5 min in case the stream wasn't up at 20:05.
- *    Skips immediately if the URL is already in state.
- *
- *  JOB 3 — "download"      (default: every 30 min)
+ *  JOB 2 — "download"      (default: every 30 min)
  *    Once a URL is in state, checks if stream is finished and downloads.
  *
- * On startup: if it's Saturday and past 20:05, both jobs run immediately
- * so a freshly deployed/restarted container catches up without waiting.
- *
- * Set RUN_NOW=true to force both jobs immediately regardless of day/time.
+ * Set RUN_NOW=true to run both jobs immediately at startup.
  */
 
 import cron from 'node-cron';
@@ -38,10 +33,12 @@ function nextCronTime(expression) {
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url)));
 import { execa } from 'execa';
 import { findLatestStreamUrl, findLongestVideoOnDate } from './findStream.js';
+import { isSameVideo } from './youtubeUrl.js';
 import { checkStreamStatus } from './checkStreamStatus.js';
 import { downloadStream } from './download.js';
-import { readState, writeState, isAlreadyDone } from './state.js';
+import { readState, writeState } from './state.js';
 import { generateNfo } from './nfo.js';
+import { extractAudio, isAudioEnabled } from './audio.js';
 import { logEvent, logIdle, logError } from './logger.js';
 
 // ─── Job: update yt-dlp ───────────────────────────────────────────────────────
@@ -50,7 +47,9 @@ async function jobUpdate() {
   const tag = '[update]';
   console.log(`${tag} Updating yt-dlp...`);
   try {
-    const { stdout, stderr } = await execa('pip3', ['install', '--break-system-packages', '-U', 'yt-dlp']);
+    // Extras must match the Dockerfile — without them pip upgrades yt-dlp alone and
+    // leaves yt-dlp-ejs (pinned to the yt-dlp version) outdated
+    const { stdout, stderr } = await execa('pip3', ['install', '--break-system-packages', '-U', 'yt-dlp[default,curl-cffi]']);
     const output = (stdout || stderr || '').trim();
     // Log just the last line which contains the version info
     const lastLine = output.split('\n').pop();
@@ -67,25 +66,13 @@ async function jobUpdate() {
 
 let findInProgress = false;
 
+/** Returns true when a new stream was saved to state. */
 async function jobFind() {
-  if (findInProgress) { console.log('[find] Already running — skipping.'); return; }
+  if (findInProgress) { console.log('[find] Already running — skipping.'); return false; }
   findInProgress = true;
   const tag = '[find]';
 
   try {
-    const state = readState();
-
-    // If we already found (or downloaded) a stream today, don't search again
-    if (state.streamUrl && state.foundAt) {
-      const tz = config.timezone;
-      const foundDate = new Date(state.foundAt).toLocaleDateString('en-US', { timeZone: tz });
-      const today    = new Date().toLocaleDateString('en-US', { timeZone: tz });
-      if (foundDate === today) {
-        logIdle(`${tag} Stream already found today (${state.status}): ${state.streamUrl} — skipping.`);
-        return;
-      }
-    }
-
     console.log(`${tag} Checking for new stream...`);
 
     const FIND_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes max
@@ -96,13 +83,25 @@ async function jobFind() {
       ),
     ]);
     if (!url) {
-      logIdle(`${tag} No matching video found (< ${config.maxAgeHours}h old, > ${config.minDurationMinutes}min). Next check at ${nextCronTime(config.findRetryCron)}.`);
-      return;
+      logIdle(`${tag} No matching video found (< ${config.maxAgeHours}h old, > ${config.minDurationMinutes}min). Next check at ${nextCronTime(config.findCron)}.`, 'no-match');
+      return false;
     }
 
-    if (isAlreadyDone(url)) {
-      logIdle(`${tag} Already downloaded: ${url}`);
-      return;
+    // Compared by video id, not by the raw URL — the same video stays a candidate
+    // for MAX_AGE_HOURS, which can cross midnight, and YouTube hands out extra
+    // tracking params (pp=, si=, t=) so the string differs from the one already
+    // in state. Treating that as a new stream reset a finished job back to
+    // "found" and re-ran the download on a file that already existed.
+    const state = readState();
+    if (isSameVideo(url, state.streamUrl)) {
+      logIdle(`${tag} Already tracked (${state.status}): ${url}`);
+      return false;
+    }
+
+    // Don't clobber a running download — the new one is picked up on a later tick
+    if (state.status === 'downloading') {
+      logIdle(`${tag} New stream ${url} found, but ${state.streamUrl} is still downloading — will retry.`);
+      return false;
     }
 
     writeState({
@@ -110,12 +109,17 @@ async function jobFind() {
       foundAt: new Date().toISOString(),
       status: 'found',
       downloadedFile: null,
+      audioFile: null,
       completedAt: null,
       error: null,
       valid: true,
     });
 
     logEvent(`${tag} Stream found: ${url}`);
+    return true;
+  } catch (err) {
+    logError(`${tag} Find failed: ${err.message}`);
+    return false;
   } finally {
     findInProgress = false;
   }
@@ -148,20 +152,28 @@ async function jobDownload() {
     const newUrl = replacement || state.streamUrl;
     if (replacement) logEvent(`${tag} Replacement found: ${newUrl}`);
     else logEvent(`${tag} No replacement found — re-downloading original: ${newUrl}`);
-    writeState({ streamUrl: newUrl, status: 'found', downloadedFile: null, completedAt: null, error: null, valid: true });
+    writeState({ streamUrl: newUrl, status: 'found', downloadedFile: null, audioFile: null, completedAt: null, error: null, valid: true });
     downloadedFile = null;
   }
+
+  // Set when the video is (re)downloaded in this tick — the audio copy must then
+  // be regenerated even if a file with the same name already exists
+  let justDownloaded = false;
+
+  // A replacement (valid=false) is an explicit "download this again" request, so
+  // the on-disk shortcut in downloadStream must not swallow it.
+  const forceDownload = state.valid === false;
 
   if (state.status !== 'done' || downloadedFile === null) {
     const streamStatus = await checkStreamStatus(state.streamUrl);
 
     if (streamStatus === 'live') {
-      logIdle(`${tag} Stream still live. Next check at ${nextCronTime(config.downloadCron)}.`);
+      logIdle(`${tag} Stream still live. Next check at ${nextCronTime(config.downloadCron)}.`, 'live');
       return;
     }
 
     if (streamStatus === 'unknown') {
-      logIdle(`${tag} Could not determine stream status. Next check at ${nextCronTime(config.downloadCron)}.`);
+      logIdle(`${tag} Could not determine stream status. Next check at ${nextCronTime(config.downloadCron)}.`, 'unknown');
       return;
     }
 
@@ -169,9 +181,10 @@ async function jobDownload() {
     logEvent(`${tag} Starting download: ${state.streamUrl}`);
 
     try {
-      downloadedFile = await downloadStream(state.streamUrl);
+      downloadedFile = await downloadStream(state.streamUrl, { force: forceDownload });
       writeState({ status: 'done', downloadedFile, completedAt: new Date().toISOString(), error: null, valid: true });
       logEvent(`${tag} Download complete: ${downloadedFile}`);
+      justDownloaded = true;
     } catch (err) {
       logError(`${tag} Download failed: ${err.message}`);
       writeState({ status: 'failed', error: err.message });
@@ -185,39 +198,48 @@ async function jobDownload() {
   if (config.generateNfo && downloadedFile) {
     await generateNfo(state.streamUrl, downloadedFile);
   }
-}
 
-// ─── Startup catch-up: run immediately if it's Saturday past 20:05 ────────────
-
-function isInStreamWindow() {
-  const now = new Date(new Date().toLocaleString('en-US', { timeZone: config.timezone }));
-  const isSaturday = now.getDay() === 6;
-  const isPast2005 = now.getHours() > 20 || (now.getHours() === 20 && now.getMinutes() >= 5);
-  const isBefore2359 = now.getHours() <= 23;
-  return isSaturday && isPast2005 && isBefore2359;
+  // ── Step 3: audio-only copy (skip if no audio dir mounted) ────────────────
+  // A failure here doesn't touch the download status — retried on the next tick
+  if (downloadedFile && isAudioEnabled()) {
+    try {
+      const audioFile = await extractAudio(downloadedFile, { overwrite: justDownloaded });
+      if (audioFile !== state.audioFile || justDownloaded) {
+        writeState({ audioFile });
+        logEvent(`[audio] Audio ready: ${audioFile}`);
+      }
+    } catch (err) {
+      logError(`[audio] Extraction failed: ${err.message}`);
+    }
+  }
 }
 
 // ─── Scheduler ────────────────────────────────────────────────────────────────
 
-if (config.runNow || isInStreamWindow()) {
-  const reason = config.runNow ? 'RUN_NOW=true' : 'Saturday stream window detected';
-  console.log(`=== sw-downloader v${version} — ${reason}, running update + both jobs immediately ===`);
+if (config.runNow) {
+  console.log(`=== sw-downloader v${version} — RUN_NOW=true, running update + both jobs immediately ===`);
   jobUpdate().then(() => jobFind()).then(() => jobDownload()).catch(console.error);
 } else {
   console.log(`=== sw-downloader v${version} started ===`);
   console.log(`Find cron    : ${config.findCron} (${config.timezone})`);
-  console.log(`Retry cron   : ${config.findRetryCron} (${config.timezone})`);
+  console.log(`Retry cron   : ${config.findRetryCron ? `${config.findRetryCron} (${config.timezone})` : 'disabled'}`);
   console.log(`Download cron: ${config.downloadCron} (${config.timezone})`);
   console.log(`Update cron  : ${config.updateCron} (${config.timezone})`);
   console.log(`Channel      : @${config.channelHandle}`);
   console.log(`Output dir   : ${config.outputDir}`);
+  console.log(`Audio dir    : ${isAudioEnabled()
+    ? `${config.audioOutputDir} (${config.audioFormat})`
+    : `disabled (${config.audioOutputDir || 'AUDIO_OUTPUT_DIR'} not mounted)`}`);
   console.log(`Max age      : ${config.maxAgeHours}h | Min duration: ${config.minDurationMinutes}min`);
-  // Update yt-dlp at startup even outside stream window
   jobUpdate().catch(console.error);
 }
 
-// Always register cron jobs (they're no-ops outside their schedule)
-cron.schedule(config.findCron, jobFind, { timezone: config.timezone });
-cron.schedule(config.findRetryCron, jobFind, { timezone: config.timezone });
+// A freshly found stream is downloaded right away instead of waiting for the download tick
+async function jobFindAndDownload() {
+  if (await jobFind()) await jobDownload();
+}
+
+cron.schedule(config.findCron, jobFindAndDownload, { timezone: config.timezone });
+if (config.findRetryCron) cron.schedule(config.findRetryCron, jobFindAndDownload, { timezone: config.timezone });
 cron.schedule(config.downloadCron, jobDownload, { timezone: config.timezone });
 cron.schedule(config.updateCron, jobUpdate, { timezone: config.timezone });
