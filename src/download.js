@@ -10,10 +10,37 @@ import { execa } from 'execa';
 import path from 'path';
 import fs from 'fs';
 import { config } from './config.js';
+import { videoId } from './youtubeUrl.js';
 
-export async function downloadStream(videoUrl) {
+/**
+ * Downloads a finished YouTube stream using yt-dlp.
+ * Returns the path of the downloaded file on success.
+ *
+ * When a file for the same video is already in the output dir, it is reused
+ * instead of being downloaded again (yt-dlp reports "has already been
+ * downloaded", creates no new file, and only re-runs the post-processors).
+ *
+ * @param {string} videoUrl
+ * @param {{ force?: boolean }} [options] force = download again even if the file exists
+ * @returns {Promise<string>} absolute path of the downloaded file
+ */
+export async function downloadStream(videoUrl, { force = false } = {}) {
   fs.mkdirSync(config.outputDir, { recursive: true });
   fs.mkdirSync(config.tempDir,   { recursive: true });
+
+  const id = videoId(videoUrl);
+
+  // The download may already be on disk while the state file says otherwise
+  // (state reset by a re-find, lost file, manual edit). Treat it as done —
+  // re-running yt-dlp would only re-embed metadata into the same file and
+  // report success without producing a "new" file.
+  if (!force) {
+    const existing = findExistingVideoFile(config.outputDir, id);
+    if (existing) {
+      console.log(`[download] Already on disk, reusing: ${existing}`);
+      return existing;
+    }
+  }
 
   const filenameTemplate = config.showYear
     ? `%(uploader)s (${config.showYear}) - %(upload_date>%Y-%m-%d)s - %(title)s [%(id)s].%(ext)s`
@@ -26,6 +53,11 @@ export async function downloadStream(videoUrl) {
     '--output', filenameTemplate,
     '--format', 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
     '--merge-output-format', 'mp4',
+    // Title, description, date and chapters + thumbnail as cover art go into the
+    // MP4 itself — the audio-only copy (audio.js) takes them from there.
+    '--embed-metadata',
+    '--embed-thumbnail',
+    '--convert-thumbnails', 'jpg',
     '--no-playlist',
     '--newline',
   ];
@@ -71,7 +103,17 @@ export async function downloadStream(videoUrl) {
   }
 
   // Find the file that appeared (or grew) since we started
-  const downloadedFile = findNewFile(config.outputDir, before, startedAt);
+  let downloadedFile = findNewFile(config.outputDir, before, startedAt);
+
+  // yt-dlp prints "has already been downloaded" and creates no new file when the
+  // target is already present. That is a finished download, not a failure — the
+  // opposite assumption is what kept jobDownload retrying the same episode.
+  if (!downloadedFile) {
+    downloadedFile = findExistingVideoFile(config.outputDir, id);
+    if (downloadedFile) {
+      console.log(`[download] Existing file untouched by yt-dlp, reusing: ${downloadedFile}`);
+    }
+  }
 
   if (!downloadedFile) {
     throw new Error('yt-dlp exited successfully but no new mp4 file was found in output dir.');
@@ -112,6 +154,31 @@ function existingMp4s(dir) {
     );
   } catch {
     return new Set();
+  }
+}
+
+/**
+ * Returns the non-empty mp4 in `dir` whose name carries `[<videoId>]`, or null.
+ * Our own filename template always appends the YouTube id, so this is the
+ * reliable way to tell "this episode is already downloaded".
+ */
+export function findExistingVideoFile(dir, id) {
+  if (!id) return null;
+  const marker = `[${id}]`;
+  try {
+    const match = fs.readdirSync(dir)
+      .filter((f) => f.endsWith('.mp4') && f.includes(marker))
+      .map((f) => path.join(dir, f))
+      .find((f) => {
+        try {
+          return fs.statSync(f).size > 0;
+        } catch {
+          return false;
+        }
+      });
+    return match || null;
+  } catch {
+    return null;
   }
 }
 

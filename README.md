@@ -2,11 +2,11 @@
 
 > **Work in progress** — expect rough edges and breaking changes.
 
-Automatically downloads the latest **Stan Wyjątkowy** Saturday stream from YouTube before the channel edits the VOD.
+Automatically downloads the latest **Stan Wyjątkowy** episode from YouTube before the channel edits the VOD.
 
 Runs as a Docker container with two independent cron jobs:
 
-- **Find job** — Playwright scrapes the channel (Home, Videos, Live tabs) looking for a video uploaded in the last 12 hours that is longer than 60 minutes
+- **Find job** — every 15 minutes, any day, Playwright scrapes the channel (Home, Videos, Live tabs) looking for a live stream or a video uploaded in the last 12 hours that is longer than 90 minutes
 - **Download job** — polls every 30 minutes; once the stream is detected as finished, downloads the full VOD via yt-dlp
 
 ---
@@ -14,8 +14,9 @@ Runs as a Docker container with two independent cron jobs:
 ## How it works
 
 ```
-Sat 20:05  →  Playwright checks channel tabs
-               ✓ video < 12h old AND > 60min → save URL to state.json
+Every 15m  →  Playwright checks channel tabs
+               ✓ live, or video < 12h old AND > 90min → save URL to state.json
+                 and run the download step right away
 
 Every 30m  →  check state
                live?     → skip, retry next tick
@@ -24,6 +25,9 @@ Every 30m  →  check state
 ```
 
 State is persisted to a JSON file so the container survives restarts without re-downloading.
+The same video is identified by its YouTube id, so re-found links with extra tracking params
+(`pp=`, `si=`, `t=`) never reset a finished job, and a file already present in the output dir
+is reused instead of being downloaded (and re-muxed) again.
 
 ---
 
@@ -49,7 +53,7 @@ docker run -d \
   ghcr.io/damianeek/sw-downloader:latest
 ```
 
-Test immediately without waiting for Saturday:
+Test immediately without waiting for cron:
 
 ```bash
 docker run --rm \
@@ -81,11 +85,15 @@ docker logs -f sw-downloader
    - Container Path: `/downloads`
    - Host Path: your media share, e.g. `/mnt/user/Media/`
 
+   Optionally add a second **Path** for audio-only copies:
+   - Container Path: `/audio`
+   - Host Path: e.g. `/mnt/user/Media/Podcasts/`
+
 4. Add **Variables** (optional, these are the defaults):
    - `TIMEZONE` = `Europe/Warsaw`
    - `CHANNEL_HANDLE` = `stan_wyjatkowy`
    - `MAX_AGE_HOURS` = `12`
-   - `MIN_DURATION_MINUTES` = `60`
+   - `MIN_DURATION_MINUTES` = `90`
 
 5. Click **Apply** — Unraid will pull the image and start the container automatically.
 
@@ -119,15 +127,18 @@ All settings are environment variables. Copy `.env.example` to `.env` and adjust
 | `OUTPUT_DIR` | `/downloads` | Where downloaded videos are saved |
 | `STATE_FILE` | `/downloads/state.json` | Persisted download state |
 | `MAX_AGE_HOURS` | `12` | Max age (hours) of video to be considered the unedited stream |
-| `MIN_DURATION_MINUTES` | `60` | Min duration (minutes) — filters out already-edited short versions |
+| `MIN_DURATION_MINUTES` | `90` | Min duration (minutes) — filters out clips and special editions (live streams always pass) |
+| `AUDIO_OUTPUT_DIR` | `/audio` (Docker), empty (local) | Where audio-only copies are saved — extraction runs only if this directory exists (see [Audio-only copy](#audio-only-copy)) |
+| `AUDIO_FORMAT` | `m4a` | `m4a` (lossless stream copy, fast) or `mp3` (re-encoded) |
 | `SHOW_YEAR` | `2022` | Show premiere year used in filename |
-| `FIND_CRON` | `5 20 * * 6` | When to look for a new stream (cron, Europe/Warsaw) |
+| `FIND_CRON` | `*/15 * * * *` | How often to look for a new episode, any day (cron, Europe/Warsaw) |
+| `FIND_RETRY_CRON` | empty | Optional extra find schedule on top of `FIND_CRON` |
 | `DOWNLOAD_CRON` | `*/30 * * * *` | How often to attempt download after stream is found |
+| `UPDATE_CRON` | `0 4 * * *` | When yt-dlp updates itself (also at startup) |
 | `TIMEZONE` | `Europe/Warsaw` | Timezone for all cron jobs |
 | `YTDLP_BIN` | `yt-dlp` | Path to yt-dlp binary |
-| `FFMPEG_LOCATION` | `/usr/bin/ffmpeg` | Path to ffmpeg (bundled in Docker, override for local dev) |
+| `FFMPEG_LOCATION` | `/usr/local/bin/ffmpeg` | Path to ffmpeg (yt-dlp static build bundled in Docker, override for local dev) |
 | `RUN_NOW` | `false` | Set to `true` to trigger immediately instead of waiting for cron |
-| `HEADLESS` | `true` | Set to `false` to show the browser window (local debugging only) |
 
 ### Docker Compose
 
@@ -152,6 +163,31 @@ services:
 Stan Wyjątkowy (2022) - 2026-04-05 - Episode title here [videoId].mp4
 ```
 
+The MP4 has the YouTube thumbnail embedded as cover art, plus title, description, upload date and chapters as metadata.
+
+---
+
+## Audio-only copy
+
+Mount a directory at `/audio` and each downloaded episode is also saved there as audio only — same filename, `.m4a` (or `.mp3` with `AUDIO_FORMAT=mp3`). Cover art, title, description and chapters are carried over from the video, so the file is ready for a podcast / audiobook player.
+
+```bash
+docker run -d \
+  --name sw-downloader \
+  --restart unless-stopped \
+  -v "/path/to/downloads:/downloads" \
+  -v "/path/to/audio:/audio" \
+  ghcr.io/damianeek/sw-downloader:latest
+```
+
+No `/audio` mount → no audio file. Extraction runs after the download (and NFO); if it fails, the video stays marked as done and extraction is retried on the next download tick.
+
+Convert an existing video by hand:
+
+```bash
+AUDIO_OUTPUT_DIR=/path/to/audio node src/audio.js "/path/to/video.mp4"
+```
+
 ---
 
 ## Local development
@@ -163,7 +199,7 @@ npx playwright install chromium
 # copy and edit .env
 cp .env.example .env
 
-# test the scraper (opens browser visibly with HEADLESS=false)
+# test the scraper (debug screenshots land next to the state file)
 node src/findStream.js
 
 # test a download directly
@@ -183,6 +219,7 @@ The state file (`state.json`) tracks what was found and downloaded. Delete it to
   "foundAt": "2026-04-05T20:05:00.000Z",
   "status": "done",
   "downloadedFile": "/downloads/Stan Wyjątkowy (2022) - 2026-04-05 - ... .mp4",
+  "audioFile": "/audio/Stan Wyjątkowy (2022) - 2026-04-05 - ... .m4a",
   "completedAt": "2026-04-05T21:03:00.000Z",
   "error": null
 }
