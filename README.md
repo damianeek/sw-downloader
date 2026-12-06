@@ -25,6 +25,9 @@ Every 30m  →  check state
 ```
 
 State is persisted to a JSON file so the container survives restarts without re-downloading.
+The same video is identified by its YouTube id, so re-found links with extra tracking params
+(`pp=`, `si=`, `t=`) never reset a finished job, and a file already present in the output dir
+is reused instead of being downloaded (and re-muxed) again.
 
 ---
 

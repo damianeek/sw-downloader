@@ -1,6 +1,6 @@
 {
   "name": "sw-downloader",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "description": "Downloads Stan Wyjątkowy Saturday streams from YouTube",
   "type": "module",
   "main": "src/index.js",

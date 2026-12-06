@@ -33,6 +33,7 @@ function nextCronTime(expression) {
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url)));
 import { execa } from 'execa';
 import { findLatestStreamUrl, findLongestVideoOnDate } from './findStream.js';
+import { isSameVideo } from './youtubeUrl.js';
 import { checkStreamStatus } from './checkStreamStatus.js';
 import { downloadStream } from './download.js';
 import { readState, writeState } from './state.js';
@@ -86,10 +87,13 @@ async function jobFind() {
       return false;
     }
 
-    // Compared by URL, not by date — the same video stays a candidate for
-    // MAX_AGE_HOURS, which can cross midnight
+    // Compared by video id, not by the raw URL — the same video stays a candidate
+    // for MAX_AGE_HOURS, which can cross midnight, and YouTube hands out extra
+    // tracking params (pp=, si=, t=) so the string differs from the one already
+    // in state. Treating that as a new stream reset a finished job back to
+    // "found" and re-ran the download on a file that already existed.
     const state = readState();
-    if (url === state.streamUrl) {
+    if (isSameVideo(url, state.streamUrl)) {
       logIdle(`${tag} Already tracked (${state.status}): ${url}`);
       return false;
     }
@@ -156,6 +160,10 @@ async function jobDownload() {
   // be regenerated even if a file with the same name already exists
   let justDownloaded = false;
 
+  // A replacement (valid=false) is an explicit "download this again" request, so
+  // the on-disk shortcut in downloadStream must not swallow it.
+  const forceDownload = state.valid === false;
+
   if (state.status !== 'done' || downloadedFile === null) {
     const streamStatus = await checkStreamStatus(state.streamUrl);
 
@@ -173,7 +181,7 @@ async function jobDownload() {
     logEvent(`${tag} Starting download: ${state.streamUrl}`);
 
     try {
-      downloadedFile = await downloadStream(state.streamUrl);
+      downloadedFile = await downloadStream(state.streamUrl, { force: forceDownload });
       writeState({ status: 'done', downloadedFile, completedAt: new Date().toISOString(), error: null, valid: true });
       logEvent(`${tag} Download complete: ${downloadedFile}`);
       justDownloaded = true;
